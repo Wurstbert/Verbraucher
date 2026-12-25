@@ -1,136 +1,209 @@
 ﻿@page "/scancode"
 @rendermode InteractiveServer
+@implements IAsyncDisposable
 @inject IJSRuntime Js
-@inject PdfService PdfService
 @inject NavigationManager Navigation
-@using ReactorBlazorQRCodeScanner
+@inject InvoiceScanService ScanService
+@inject ILogger<ScanCode> Logger
 @using Verbraucher.Services
-@using Microsoft.Extensions.Logging;
+@using Microsoft.Extensions.Logging
 
 <PageTitle>Verbraucher</PageTitle>
 
+@* Markup enthält NUR Markup - keine Methodenaufrufe.
+   Start/Stop des Scanners passiert in OnAfterRenderAsync. *@
 @if (IsLoading)
 {
-    StopScanning();
     <div class="high center">
         <div class="spinner"></div>
     </div>
 }
 else
 {
-    <div>Bitte QR-Kod einlesen</div>
-    <QRCodeScanner Width="75%" />
-    StartScanning();
+    <div>Bitte QR-Kod einlesen:</div>
+    <div class="qr-scanner">
+        <div id="qr-loading">Kamera wird gestartet ...</div>
+        <video id="qr-video" playsinline muted autoplay
+               style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none"></video>
+        <canvas id="qr-canvas" hidden></canvas>
+        <div id="qr-output" hidden><b>QR-Code:</b> <span id="qr-output-data"></span></div>
+    </div>
 }
 
 <button @onclick="() => IsLoading = !IsLoading">M</button>
 
 
-
 @code {
 
-    private QRCodeScannerJsInterop? QrCodeScannerJsInterop;
-    private Action<string>? OnQrCodeScanAction;
+    private IJSObjectReference? ScannerModule;
+    private DotNetObjectReference<ScanCode>? SelfReference;
+    private Guid? PendingOnInit;
+    private Task<Guid?>? RunningOnInit;
+    private bool Disposed;
 
-    private bool IsScanningDone { get; set; } = false;
+    private bool ScannerRunning { get; set; } = false;
     private bool IsLoading { get; set; } = false;
 
+    protected override void OnInitialized()
+    {
+        // Nach Bildschirm-aus/Reconnect kann der Circuit neu aufgebaut werden.
+        // Dann entweder ein bereits fertiges Ergebnis abholen oder einem noch
+        // laufenden Hintergrund-Scan folgen.
+        var status = ScanService.GetStatus();
+        if (status.PendingInvoiceId is Guid pending)
+        {
+            PendingOnInit = pending;
+            IsLoading = true;
+        }
+        else if (status.RunningScan is Task<Guid?> running)
+        {
+            RunningOnInit = running;
+            IsLoading = true;
+        }
+    }
+
+    // Der Scanner-Zustand wird nach jedem Render mit IsLoading abgeglichen.
+    // Nötig, weil der Scanner aus dem DOM verschwindet, sobald der Spinner
+    // angezeigt wird - danach muss neu initialisiert werden.
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
-        //var invoiceId = PdfService.Parse("C:\\Zufall\\a80eea90-757b-432d-9910-4285c096a2e1.pdf").ToString();
-        //Navigation.NavigateTo($"/invoicelineitems/{invoiceId.ToString()}");
-        // if (!firstRender || IsScanningDone)
-        // {
-        //     return;
-        // }
+        if (PendingOnInit is Guid pending)
+        {
+            PendingOnInit = null;
+            NavigateToInvoice(pending);
+            return;
+        }
 
-        ///
-        //pdfService.Parse("C:\\Zufall\\2c2f9d79-0b1f-4051-84cc-36d914e04020.pdf");
-        //pdfService.Parse("C:\\Zufall\\286ca0df-d987-4d14-b359-f68f861e0253.pdf");
-        //navigation.NavigateTo("/productsoverview");
-        ///
-        //await StartScanning();
+        if (RunningOnInit is Task<Guid?> running)
+        {
+            RunningOnInit = null;
+            await FollowScanAsync(running);
+            return;
+        }
+
+        if (!IsLoading && !ScannerRunning)
+        {
+            await StartScanning();
+            ScannerRunning = true;
+        }
+        else if (IsLoading && ScannerRunning)
+        {
+            await StopScanning();
+            ScannerRunning = false;
+        }
     }
 
     private async Task StartScanning()
     {
-        OnQrCodeScanAction = (code) => OnQrCodeScan(code);
-
-        QrCodeScannerJsInterop = new QRCodeScannerJsInterop(Js);
-        await QrCodeScannerJsInterop.Init(OnQrCodeScanAction);
+        try
+        {
+            SelfReference ??= DotNetObjectReference.Create(this);
+            ScannerModule ??= await Js.InvokeAsync<IJSObjectReference>("import", "./qrScanner.js");
+            await ScannerModule.InvokeVoidAsync("start", SelfReference);
+        }
+        catch (Exception ex) when (ex is JSDisconnectedException or TaskCanceledException or OperationCanceledException)
+        {
+            // Circuit ist gerade weg - beim Reconnect wird neu gerendert.
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Scanner konnte nicht gestartet werden.");
+        }
     }
 
     private async Task StopScanning()
     {
-        if (QrCodeScannerJsInterop != null)
+        if (ScannerModule != null)
         {
-            await QrCodeScannerJsInterop.StopRecording();
+            try
+            {
+                await ScannerModule.InvokeVoidAsync("stop");
+            }
+            catch (Exception ex) when (ex is JSDisconnectedException or TaskCanceledException or OperationCanceledException or JSException)
+            {
+                // Circuit evtl. schon tot / Seite bereits entfernt
+            }
         }
     }
 
-    private void OnQrCodeScan(string code)
+    public async ValueTask DisposeAsync()
     {
-        //Console.WriteLine($"OnQrCodeScan {code}");
-        //QrCode = code;
-        // string[] values = { code.Replace("id", "pdf"), "_blank" };
-        // CancellationToken token = new CancellationToken(false);
-        // JS.InvokeAsync<object>("open", token, values);
+        Disposed = true;
 
-        string fileNamePdf = $"/home/wursti/Public/RawInvoices/{code.Split("/").Last()}.pdf";
-        string fileNameHtml = $"/home/wursti/Public/RawInvoices/{code.Split("/").Last()}.html";
+        // Kamera freigeben, wenn die Seite verlassen wird
+        try { await StopScanning(); } catch { /* Circuit evtl. schon tot */ }
 
-        using ILoggerFactory factory = LoggerFactory.Create(builder => builder.AddConsole());
-        ILogger logger = factory.CreateLogger("Program");
-        logger.LogInformation($"Hello World! {fileNamePdf}");
+        if (ScannerModule != null)
+        {
+            try { await ScannerModule.DisposeAsync(); } catch { /* egal */ }
+        }
 
-        if (File.Exists(fileNamePdf))
+        SelfReference?.Dispose();
+    }
+
+    [JSInvokable]
+    public Task OnQrCodeDetected(string code)
+    {
+        return InvokeAsync(() => OnQrCodeScan(code));
+    }
+
+    private Task OnQrCodeScan(string code)
+    {
+        if (IsLoading)
+        {
+            // Der Scanner kann denselben Code in mehreren Frames melden,
+            // bevor der Stop beim Browser ankommt.
+            return Task.CompletedTask;
+        }
+
+        string name = code.Split('/').Last();
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            Logger.LogWarning("Unbrauchbarer Code: {Code}", code);
+            return Task.CompletedTask;
+        }
+
+        IsLoading = true;
+        StateHasChanged();
+
+        Task<Guid?> scanTask = ScanService.StartScan(code);
+        return FollowScanAsync(scanTask);
+    }
+
+    private async Task FollowScanAsync(Task<Guid?> scanTask)
+    {
+        try
+        {
+            Guid? invoiceId = await scanTask;
+            if (invoiceId is Guid id)
+            {
+                NavigateToInvoice(id);
+                return;
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Scan-Verarbeitung fehlgeschlagen.");
+        }
+
+        if (Disposed)
         {
             return;
         }
 
-        StopScanning();
-        IsScanningDone = true;
-        IsLoading = true;
+        IsLoading = false;
         StateHasChanged();
+    }
 
-        // Aufruf der Landeseite vortäuschen, um PDF-Erstellung anzustoßen
-        for (int i = 1; i <= 5; i++)
+    private void NavigateToInvoice(Guid invoiceId)
+    {
+        // Wenn der Circuit während des Scans verworfen wurde, übernimmt die
+        // neu geladene Scan-Seite das pending-Ergebnis (siehe OnInitialized).
+        if (Disposed)
         {
-            using (var client = new HttpClient())
-            {
-                client.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0");
-                client.DefaultRequestHeaders.Accept.ParseAdd("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-                client.DefaultRequestHeaders.AcceptLanguage.ParseAdd("de,en-US;q=0.7,en;q=0.3");
-                client.DefaultRequestHeaders.Add("Sec-Fetch-User", "?1");
-                client.DefaultRequestHeaders.Add("Sec-Fetch-Dest", "document");
-                client.DefaultRequestHeaders.Add("Sec-Fetch-Mode", "navigate");
-                client.DefaultRequestHeaders.Add("Sec-Fetch-Site", "none");
-
-                using (var stream = client.GetStreamAsync(code))
-                {
-                    using (var fileStream = new FileStream(fileNameHtml, FileMode.OpenOrCreate))
-                    {
-                        stream.Result.CopyTo(fileStream);
-                    }
-                }
-            }
-
-            Thread.Sleep(i * 2000);
+            return;
         }
 
-
-        using (var client = new HttpClient())
-        {
-            using (var stream = client.GetStreamAsync(code.Replace("id", "pdf")))
-            {
-                using (var fileStream = new FileStream(fileNamePdf, FileMode.OpenOrCreate))
-                {
-                    stream.Result.CopyTo(fileStream);
-                }
-            }
-        }
-
-        var invoiceId = PdfService.Parse(fileNamePdf).ToString();
-        Navigation.NavigateTo($"/invoicelineitems/{invoiceId.ToString()}");
+        Navigation.NavigateTo($"/invoicelineitems/{invoiceId}");
     }
 }

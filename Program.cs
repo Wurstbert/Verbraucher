@@ -6,13 +6,14 @@ using Verbraucher.Persistence;
 using Verbraucher.Services;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.Configuration.AddJsonFile("E:\\Lager\\secrets.json");
+//builder.Configuration.AddJsonFile("E:\\Lager\\secrets.json");
 
 builder.Services.AddRazorComponents()
     .AddInteractiveServerComponents();
 
 builder.Services.AddScoped<Repository>();
 builder.Services.AddScoped<PdfService>();
+builder.Services.AddSingleton<InvoiceScanService>();
 
 // https://css-tricks.com/snippets/css/a-guide-to-flexbox/
 builder.Services
@@ -37,6 +38,15 @@ if (!app.Environment.IsDevelopment())
 app.UseAntiforgery();
 
 app.MapStaticAssets();
+
+// Vom Browser gesetzt, sobald die Rechnungsübersicht tatsächlich angezeigt
+// wurde. Erst dann darf ein fertiges Scan-Ergebnis als zugestellt gelten.
+app.MapPost("/api/scan/ack", (Guid? id, InvoiceScanService scanService) =>
+{
+    scanService.Acknowledge(id);
+    return Results.NoContent();
+});
+
 app.MapRazorComponents<App>()
     .AddInteractiveServerRenderMode();
 

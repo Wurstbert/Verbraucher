@@ -24,7 +24,9 @@ public class PdfService
         var invoiceId = Guid.Parse(Path.GetFileNameWithoutExtension(filePath));
         if (repository.GetInvoice(invoiceId) != null)
         {
-            return null;
+            // Schon importiert - ID zurückgeben, damit die Übersicht trotzdem
+            // geöffnet wird (z.B. nach einem abgebrochenen/verlorenen Scan).
+            return invoiceId;
         }
 
         string pdfString = GetPdfString(filePath);

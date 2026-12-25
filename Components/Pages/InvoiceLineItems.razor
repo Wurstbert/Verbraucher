@@ -1,6 +1,7 @@
 ﻿@page "/invoicelineitems/{invoiceId:guid?}"
 @inject IDbContextFactory<VerbraucherContext> contextFacory
 @inject Repository repository
+@inject IJSRuntime Js
 @using Microsoft.EntityFrameworkCore
 @using System.Globalization
 @using Verbraucher.Entities
@@ -11,7 +12,7 @@
 {
     @foreach (var invoice in invoiceId is null
       ? context.Invoices.Include(invoice => invoice.InvoiceLineItems).ThenInclude(item => item.Product)
-      .OrderByDescending(invoice => invoice.IssuedAt)
+      .OrderByDescending(invoice => invoice.IssuedAt).Take(10)
       : context.Invoices.Where(invoice => invoice.Id == invoiceId).Include(invoice => invoice.InvoiceLineItems).ThenInclude(item => item.Product)
       .OrderByDescending(invoice => invoice.IssuedAt))
     {
@@ -43,6 +44,29 @@
 @code {
     [Parameter]
     public Guid? invoiceId { get; set; }
+
+    private bool scanAcknowledged;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender || scanAcknowledged)
+        {
+            return;
+        }
+
+        // Nur wenn der Browser diese Seite wirklich erreicht hat, darf das
+        // Scan-Ergebnis als zugestellt gelöscht werden. Bei getrenntem Circuit
+        // läuft dieser JS-Aufruf erst nach dem Aufwachen/Reconnect.
+        try
+        {
+            await Js.InvokeVoidAsync("verbraucherAckScan", invoiceId?.ToString() ?? "");
+            scanAcknowledged = true;
+        }
+        catch
+        {
+            // Circuit evtl. gerade getrennt - pending bleibt dann erhalten.
+        }
+    }
 
     private void SetResponsible(InvoiceLineItem item, Debtor? debtor)
     {

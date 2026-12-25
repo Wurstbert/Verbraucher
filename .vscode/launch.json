@@ -1,0 +1,24 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Verbraucher (lokal)",
+            "type": "coreclr",
+            "request": "launch",
+            "preLaunchTask": "deploy to raspi",
+            "program": "${workspaceFolder}/bin/Debug/net9.0/Verbraucher.dll",
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "stopAtEntry": false,
+            "env": {
+                "ASPNETCORE_ENVIRONMENT": "Development",
+                "ASPNETCORE_URLS": "https://localhost:4301;http://localhost:4300"
+            },
+            "serverReadyAction": {
+                "action": "openExternally",
+                "pattern": "\\bNow listening on:\\s+(https?://\\S+)",
+                "uriFormat": "%s/scancode"
+            }
+        }
+    ]
+}

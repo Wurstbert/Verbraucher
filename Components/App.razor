@@ -23,6 +23,19 @@
             <BottomMenu @rendermode="InteractiveServer" />
         </div>
     </div>
+    <script>
+        window.verbraucherAckScan = function (invoiceId) {
+            var url = '/api/scan/ack';
+            if (invoiceId) {
+                url += '?id=' + encodeURIComponent(invoiceId);
+            }
+            if (navigator.sendBeacon) {
+                navigator.sendBeacon(url);
+            } else {
+                fetch(url, { method: 'POST', keepalive: true });
+            }
+        };
+    </script>
     <script src="_framework/blazor.web.js"></script>
 </body>
 
