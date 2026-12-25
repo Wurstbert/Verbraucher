@@ -1,12 +1,26 @@
 ﻿@page "/invoicelineitems/{invoiceId:guid?}"
 @inject IDbContextFactory<VerbraucherContext> contextFacory
 @inject Repository repository
-@inject IJSRuntime Js
+@inject InvoiceImportService importService
 @using Microsoft.EntityFrameworkCore
 @using System.Globalization
 @using Verbraucher.Entities
 @using Verbraucher.Persistence
+@using Verbraucher.Services
 
+@if (runningImport is { IsCompleted: false })
+{
+    <div class="high center">
+        <div class="spinner"></div>
+    </div>
+    return;
+}
+
+@if (invoiceId is Guid id && repository.GetInvoice(id) is null)
+{
+    <div>Rechnung nicht gefunden. Bitte erneut einlesen.</div>
+    return;
+}
 
 @using (var context = contextFacory.CreateDbContext())
 {
@@ -45,26 +59,15 @@
     [Parameter]
     public Guid? invoiceId { get; set; }
 
-    private bool scanAcknowledged;
+    private Task? runningImport;
 
-    protected override async Task OnAfterRenderAsync(bool firstRender)
+    protected override async Task OnParametersSetAsync()
     {
-        if (!firstRender || scanAcknowledged)
-        {
-            return;
-        }
+        runningImport = invoiceId is Guid id ? importService.Find(id) : null;
 
-        // Nur wenn der Browser diese Seite wirklich erreicht hat, darf das
-        // Scan-Ergebnis als zugestellt gelöscht werden. Bei getrenntem Circuit
-        // läuft dieser JS-Aufruf erst nach dem Aufwachen/Reconnect.
-        try
+        if (runningImport != null)
         {
-            await Js.InvokeVoidAsync("verbraucherAckScan", invoiceId?.ToString() ?? "");
-            scanAcknowledged = true;
-        }
-        catch
-        {
-            // Circuit evtl. gerade getrennt - pending bleibt dann erhalten.
+            await runningImport;
         }
     }
 

@@ -24,18 +24,18 @@ public class PdfService
         var invoiceId = Guid.Parse(Path.GetFileNameWithoutExtension(filePath));
         if (repository.GetInvoice(invoiceId) != null)
         {
-            // Schon importiert - ID zurückgeben, damit die Übersicht trotzdem
-            // geöffnet wird (z.B. nach einem abgebrochenen/verlorenen Scan).
-            return invoiceId;
+            return null;
         }
 
         string pdfString = GetPdfString(filePath);
-        repository.SaveInvoices(new List<Invoice> { new Invoice { Id = invoiceId, CreatedAt = DateTime.Now, IssuedAt = GetIssuedAt(pdfString) } });
 
         var invoiceBlocks = GetInvoiceBlocks(pdfString);
         repository.SaveToTextFile(filePath, invoiceBlocks);
 
         var invoiceLineItems = ConvertToInvoiceLineItems(invoiceId, invoiceBlocks);
+
+        // Erst speichern, wenn alles gelesen werden konnte
+        repository.SaveInvoices(new List<Invoice> { new Invoice { Id = invoiceId, CreatedAt = DateTime.Now, IssuedAt = GetIssuedAt(pdfString) } });
         repository.SaveInvoiceLineItems(invoiceLineItems);
 
         return invoiceId;
@@ -46,7 +46,7 @@ public class PdfService
         DateTime issuedAt;
         var dateLine = Regex.Match(pdfString, @"\d{2}\.\d{2}\.\d{4}.*?T‑ID").Value;
         var dateTimeString = $"{dateLine.Split()[0]} {dateLine.Split().Where(x => !string.IsNullOrWhiteSpace(x)).ToList()[1]}";
-        if (DateTime.TryParse(dateTimeString, out issuedAt))
+        if (DateTime.TryParse(dateTimeString, CultureInfo.CreateSpecificCulture("de-DE"), out issuedAt))
         {
             return issuedAt;
         }

@@ -3,207 +3,53 @@
 @implements IAsyncDisposable
 @inject IJSRuntime Js
 @inject NavigationManager Navigation
-@inject InvoiceScanService ScanService
-@inject ILogger<ScanCode> Logger
+@inject InvoiceImportService ImportService
+@using ReactorBlazorQRCodeScanner
 @using Verbraucher.Services
-@using Microsoft.Extensions.Logging
 
 <PageTitle>Verbraucher</PageTitle>
 
-@* Markup enthält NUR Markup - keine Methodenaufrufe.
-   Start/Stop des Scanners passiert in OnAfterRenderAsync. *@
-@if (IsLoading)
-{
-    <div class="high center">
-        <div class="spinner"></div>
-    </div>
-}
-else
-{
-    <div>Bitte QR-Kod einlesen:</div>
-    <div class="qr-scanner">
-        <div id="qr-loading">Kamera wird gestartet ...</div>
-        <video id="qr-video" playsinline muted autoplay
-               style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none"></video>
-        <canvas id="qr-canvas" hidden></canvas>
-        <div id="qr-output" hidden><b>QR-Code:</b> <span id="qr-output-data"></span></div>
-    </div>
-}
-
-<button @onclick="() => IsLoading = !IsLoading">M</button>
-
+<div>Bitte QR-Kod einlesen</div>
+<QRCodeScanner Width="75%" />
 
 @code {
 
-    private IJSObjectReference? ScannerModule;
-    private DotNetObjectReference<ScanCode>? SelfReference;
-    private Guid? PendingOnInit;
-    private Task<Guid?>? RunningOnInit;
-    private bool Disposed;
+    private QRCodeScannerJsInterop? QrCodeScannerJsInterop;
 
-    private bool ScannerRunning { get; set; } = false;
-    private bool IsLoading { get; set; } = false;
-
-    protected override void OnInitialized()
-    {
-        // Nach Bildschirm-aus/Reconnect kann der Circuit neu aufgebaut werden.
-        // Dann entweder ein bereits fertiges Ergebnis abholen oder einem noch
-        // laufenden Hintergrund-Scan folgen.
-        var status = ScanService.GetStatus();
-        if (status.PendingInvoiceId is Guid pending)
-        {
-            PendingOnInit = pending;
-            IsLoading = true;
-        }
-        else if (status.RunningScan is Task<Guid?> running)
-        {
-            RunningOnInit = running;
-            IsLoading = true;
-        }
-    }
-
-    // Der Scanner-Zustand wird nach jedem Render mit IsLoading abgeglichen.
-    // Nötig, weil der Scanner aus dem DOM verschwindet, sobald der Spinner
-    // angezeigt wird - danach muss neu initialisiert werden.
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
-        if (PendingOnInit is Guid pending)
+        if (firstRender)
         {
-            PendingOnInit = null;
-            NavigateToInvoice(pending);
-            return;
-        }
-
-        if (RunningOnInit is Task<Guid?> running)
-        {
-            RunningOnInit = null;
-            await FollowScanAsync(running);
-            return;
-        }
-
-        if (!IsLoading && !ScannerRunning)
-        {
-            await StartScanning();
-            ScannerRunning = true;
-        }
-        else if (IsLoading && ScannerRunning)
-        {
-            await StopScanning();
-            ScannerRunning = false;
+            QrCodeScannerJsInterop = new QRCodeScannerJsInterop(Js);
+            await QrCodeScannerJsInterop.Init(OnQrCodeScan);
         }
     }
 
-    private async Task StartScanning()
+    private void OnQrCodeScan(string code)
     {
-        try
+        // Die Rechnungs-ID steht am Ende der URL im QR-Kod
+        if (!Guid.TryParse(code.Split("/").Last(), out var invoiceId))
         {
-            SelfReference ??= DotNetObjectReference.Create(this);
-            ScannerModule ??= await Js.InvokeAsync<IJSObjectReference>("import", "./qrScanner.js");
-            await ScannerModule.InvokeVoidAsync("start", SelfReference);
+            return;
         }
-        catch (Exception ex) when (ex is JSDisconnectedException or TaskCanceledException or OperationCanceledException)
-        {
-            // Circuit ist gerade weg - beim Reconnect wird neu gerendert.
-        }
-        catch (Exception ex)
-        {
-            Logger.LogError(ex, "Scanner konnte nicht gestartet werden.");
-        }
-    }
 
-    private async Task StopScanning()
-    {
-        if (ScannerModule != null)
-        {
-            try
-            {
-                await ScannerModule.InvokeVoidAsync("stop");
-            }
-            catch (Exception ex) when (ex is JSDisconnectedException or TaskCanceledException or OperationCanceledException or JSException)
-            {
-                // Circuit evtl. schon tot / Seite bereits entfernt
-            }
-        }
+        // Sofort weiterleiten, solange das Handy noch an ist. Die Übersicht wartet auf den Import.
+        ImportService.Start(invoiceId, code);
+        Navigation.NavigateTo($"/invoicelineitems/{invoiceId}");
     }
 
     public async ValueTask DisposeAsync()
     {
-        Disposed = true;
-
-        // Kamera freigeben, wenn die Seite verlassen wird
-        try { await StopScanning(); } catch { /* Circuit evtl. schon tot */ }
-
-        if (ScannerModule != null)
-        {
-            try { await ScannerModule.DisposeAsync(); } catch { /* egal */ }
-        }
-
-        SelfReference?.Dispose();
-    }
-
-    [JSInvokable]
-    public Task OnQrCodeDetected(string code)
-    {
-        return InvokeAsync(() => OnQrCodeScan(code));
-    }
-
-    private Task OnQrCodeScan(string code)
-    {
-        if (IsLoading)
-        {
-            // Der Scanner kann denselben Code in mehreren Frames melden,
-            // bevor der Stop beim Browser ankommt.
-            return Task.CompletedTask;
-        }
-
-        string name = code.Split('/').Last();
-        if (string.IsNullOrWhiteSpace(name))
-        {
-            Logger.LogWarning("Unbrauchbarer Code: {Code}", code);
-            return Task.CompletedTask;
-        }
-
-        IsLoading = true;
-        StateHasChanged();
-
-        Task<Guid?> scanTask = ScanService.StartScan(code);
-        return FollowScanAsync(scanTask);
-    }
-
-    private async Task FollowScanAsync(Task<Guid?> scanTask)
-    {
         try
         {
-            Guid? invoiceId = await scanTask;
-            if (invoiceId is Guid id)
+            if (QrCodeScannerJsInterop != null)
             {
-                NavigateToInvoice(id);
-                return;
+                await QrCodeScannerJsInterop.StopRecording();
             }
         }
-        catch (Exception ex)
+        catch (JSDisconnectedException)
         {
-            Logger.LogError(ex, "Scan-Verarbeitung fehlgeschlagen.");
+            // Browser ist schon weg, damit ist auch die Kamera aus
         }
-
-        if (Disposed)
-        {
-            return;
-        }
-
-        IsLoading = false;
-        StateHasChanged();
-    }
-
-    private void NavigateToInvoice(Guid invoiceId)
-    {
-        // Wenn der Circuit während des Scans verworfen wurde, übernimmt die
-        // neu geladene Scan-Seite das pending-Ergebnis (siehe OnInitialized).
-        if (Disposed)
-        {
-            return;
-        }
-
-        Navigation.NavigateTo($"/invoicelineitems/{invoiceId}");
     }
 }
